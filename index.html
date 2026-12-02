@@ -398,6 +398,7 @@
       <line x1="8" y1="23" x2="16" y2="23"/>
     </svg>
   </button>
+  <button class="side-btn" id="aiBtn" title="AI assist">✨</button>
   <button class="side-btn" id="exportBtn" title="Export">⬆</button>
 </div>
 
@@ -418,6 +419,20 @@
     <div class="modal-actions">
       <button class="btn-danger" id="deleteEntryBtn">Delete</button>
       <button class="btn-primary" id="saveEntryBtn">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- AI Assist Modal -->
+<div class="modal-backdrop" id="aiBackdrop">
+  <div class="modal">
+    <h2>AI assist</h2>
+    <p style="font-size:13px;opacity:.7;margin:0 0 12px">Optional. When a heard species is a shaky match, asks Claude to pick the best fit. Needs internet; offline always uses the built-in matcher. Use your own API key (set a low spend limit); it is stored only on this device.</p>
+    <div class="field"><label>Anthropic API key</label><input id="aiKey" type="password" autocomplete="off" placeholder="sk-ant-..."></div>
+    <div class="field"><label><input id="aiEnabled" type="checkbox"> Turn on AI assist</label></div>
+    <div class="modal-actions">
+      <button class="btn-ghost" id="aiCloseBtn">Cancel</button>
+      <button class="btn-primary" id="aiSaveBtn">Save</button>
     </div>
   </div>
 </div>
@@ -452,6 +467,14 @@ const state = {
   sessionStart: Date.now(),
   editingId: null
 };
+
+// AI assist settings (device-local; key never leaves this phone except to api.anthropic.com)
+const aiSettings = {
+  enabled: false, apiKey: '',
+  load() { try { this.enabled = localStorage.getItem('fieldlark.ai') === '1'; this.apiKey = localStorage.getItem('fieldlark.key') || ''; } catch (e) {} },
+  save() { try { localStorage.setItem('fieldlark.ai', this.enabled ? '1' : '0'); localStorage.setItem('fieldlark.key', this.apiKey); } catch (e) {} }
+};
+aiSettings.load();
 
 const feed = document.getElementById('feed');
 const emptyState = document.getElementById('emptyState');
@@ -603,7 +626,7 @@ const SPECIES_ALIASES = {
   "crow": "American Crow", "starling": "European Starling", "goldfinch": "American Goldfinch",
   "pigeon": "Rock Pigeon", "seagull": "Ring-billed Gull", "hawk": "Red-tailed Hawk",
   "titmouse": "Tufted Titmouse", "nuthatch": "White-breasted Nuthatch", "wren": "Carolina Wren",
-  "junco": "Dark-eyed Junco", "chestnut back": "Chestnut-backed Chickadee",
+  "junco": "Dark-eyed Junco", "scrub jay": "California Scrub-Jay", "scrubjay": "California Scrub-Jay", "scrub-jay": "California Scrub-Jay", "california scrubjay": "California Scrub-Jay", "california scrub jay": "California Scrub-Jay", "chestnut back": "Chestnut-backed Chickadee",
   "chestnut backed": "Chestnut-backed Chickadee", "chestnut backed chickadee": "Chestnut-backed Chickadee"
 };
 
@@ -744,6 +767,32 @@ const SPECIES_NORMALIZED = SPECIES_LIST.map(name => ({
 
 const MATCH_THRESHOLD = 0.6;
 
+// Words that begin/appear in dozens of species names. Heard alone they must
+// never match (e.g. "American" alone must not become "American Coot").
+const GENERIC_MODIFIERS = new Set(['american','northern','southern','eastern','western','common',
+  'great','greater','lesser','little','red','black','white','blue','green','yellow','brown','gray','grey',
+  'golden','ring','billed','crowned','tailed','winged','headed','bellied','backed','breasted','eyed','spotted',
+  'long','short','small','large','house','wood','water','sea','marsh','mountain','field']);
+
+function isGenericOnly(clean) {
+  const toks = clean.split(' ').filter(Boolean);
+  return toks.length > 0 && toks.every(t => GENERIC_MODIFIERS.has(t.replace(/s$/, '')) || GENERIC_MODIFIERS.has(t));
+}
+
+// Top-N fuzzy candidates for a piece of heard text (used to give the LLM a short list)
+function topCandidates(text, n = 8) {
+  const clean = text.trim().toLowerCase().replace(/[-']/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  return SPECIES_NORMALIZED
+    .map(s => {
+      const whole = similarity(clean, s.norm);
+      const tokens = tokenOverlap(clean, s.norm);
+      return { name: s.name, score: Math.max(whole, tokens * 0.9 + whole * 0.1) };
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, n);
+}
+
 function matchSpecies(text) {
   const clean = text.trim().toLowerCase().replace(/[-']/g, ' ').replace(/\s+/g, ' ').trim();
   const singular = clean.replace(/s\b/g, '');
@@ -760,6 +809,10 @@ function matchSpecies(text) {
   // order and minor mis-hearings ("chestnut back" vs "chestnut backed
   // chickadee") both score well.
   let best = null, bestScore = 0;
+  if (isGenericOnly(clean)) {
+    const fb = text.trim().split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+    return { name: fb, matched: false, score: 0 };
+  }
   for (const s of SPECIES_NORMALIZED) {
     const whole = similarity(clean, s.norm);
     const tokens = tokenOverlap(clean, s.norm);
@@ -774,6 +827,54 @@ function matchSpecies(text) {
   // 4. No confident match — fall back to whatever was said, title-cased
   const fallback = text.trim().split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
   return { name: fallback, matched: false, score: bestScore };
+}
+
+// ═══════════════════════════ OPTIONAL AI DISAMBIGUATION ═══════════════════
+// Only used for low-confidence matches, only when the user has turned it on
+// and saved their own API key, and only when online. Anything that goes wrong
+// (offline, timeout, bad answer) falls back to the local fuzzy matcher.
+const AI_TRIGGER_SCORE = 0.9;   // below this local score, ask the AI
+const AI_TIMEOUT_MS = 4000;
+const AI_MODEL = 'claude-haiku-5-5';
+
+async function resolveWithLLM(chunks, candidates, opts) {
+  const { apiKey, fetchImpl, month } = opts || {};
+  if (!apiKey || !fetchImpl) return null;
+  const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), AI_TIMEOUT_MS) : null;
+  try {
+    const prompt =
+      'A birder spoke a sighting aloud. A speech recognizer produced these competing transcripts of one utterance:\n' +
+      chunks.map(c => '- "' + c + '"').join('\n') +
+      '\n\nCandidate North American species (from a fuzzy matcher):\n' +
+      candidates.map(c => '- ' + c).join('\n') +
+      '\n\nMonth: ' + (month || 'unknown') +
+      '\nWhich candidate did the birder most likely say? Choose ONLY from the candidates. ' +
+      'If none plausibly fits, answer null. Reply with JSON only: {"species": "<exact candidate name or null>"}';
+    const res = await fetchImpl('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      signal: ctrl ? ctrl.signal : undefined,
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true'
+      },
+      body: JSON.stringify({ model: AI_MODEL, max_tokens: 60, messages: [{ role: 'user', content: prompt }] })
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const txt = (data.content && data.content[0] && data.content[0].text) || '';
+    const m = txt.match(/\{[\s\S]*\}/);
+    if (!m) return null;
+    const name = JSON.parse(m[0]).species;
+    // Never trust the model's output: must be one of the offered candidates.
+    return candidates.includes(name) ? name : null;
+  } catch (e) {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 // ═══════════════════════════ ENTRY MANAGEMENT ═══════════════════════════
@@ -967,8 +1068,10 @@ function extendPendingWindow() {
 function commitPendingTranscript() {
   if (!pendingChunks.length) return;
   liveTranscript.classList.remove('show');
+  const chunks = pendingChunks;   // snapshot: new speech may arrive while the AI call is in flight
+  pendingChunks = [];
 
-  const parsedChunks = pendingChunks.map(chunk => {
+  const parsedChunks = chunks.map(chunk => {
     const { clean, tags } = extractBehaviorTags(chunk);
     const { count, explicit, speciesText } = extractCountAndSpeciesText(clean);
     const match = matchSpecies(speciesText);
@@ -989,25 +1092,40 @@ function commitPendingTranscript() {
   // chunk caught "juvenile" and another caught "male", keep both.
   const allTags = [...new Set(parsedChunks.flatMap(p => p.tags))];
 
-  const uniqueRaw = [...new Set(pendingChunks)].join(' / ');
+  const uniqueRaw = [...new Set(chunks)].join(' / ');
 
   // If nothing matched and the leftover text is just a number word / filler,
   // this was almost certainly a cut-off fragment, not a real species — drop it.
   if (!bestSpeciesChunk.match.matched && isJunkFragment(bestSpeciesChunk.speciesText)) {
     showToast(`Didn't catch a species — heard "${uniqueRaw}"`, true);
-    pendingChunks = [];
     return;
   }
 
-  addEntry({
+  const entry = {
     species: bestSpeciesChunk.match.name,
     matched: bestSpeciesChunk.match.matched,
     count: bestCount,
     raw: uniqueRaw,
     tags: allTags
-  });
+  };
 
-  pendingChunks = [];
+  // Optional AI second opinion on shaky matches
+  const apiKey = aiSettings.enabled ? aiSettings.apiKey : '';
+  if (apiKey && navigator.onLine && bestSpeciesChunk.match.score < AI_TRIGGER_SCORE) {
+    const seen = new Set(), candidates = [];
+    parsedChunks.forEach(p => topCandidates(p.speciesText, 5).forEach(c => {
+      if (!seen.has(c.name)) { seen.add(c.name); candidates.push(c.name); }
+    }));
+    const month = new Date().toLocaleString('en-US', { month: 'long' });
+    resolveWithLLM([...new Set(chunks)], candidates.slice(0, 10), { apiKey, fetchImpl: fetch.bind(window), month })
+      .then(name => {
+        if (name) { entry.species = name; entry.matched = true; showToast('AI matched: ' + name); }
+        addEntry(entry);
+      });
+    return;
+  }
+
+  addEntry(entry);
 }
 
 function startRecording() {
@@ -1069,6 +1187,21 @@ function buildCSV() {
     return s.includes(',') ? `"${s}"` : s;
   }).join(',')).join('\n');
 }
+
+const aiBackdrop = document.getElementById('aiBackdrop');
+document.getElementById('aiBtn').addEventListener('click', () => {
+  document.getElementById('aiKey').value = aiSettings.apiKey;
+  document.getElementById('aiEnabled').checked = aiSettings.enabled;
+  aiBackdrop.classList.add('open');
+});
+document.getElementById('aiCloseBtn').addEventListener('click', () => aiBackdrop.classList.remove('open'));
+document.getElementById('aiSaveBtn').addEventListener('click', () => {
+  aiSettings.apiKey = document.getElementById('aiKey').value.trim();
+  aiSettings.enabled = document.getElementById('aiEnabled').checked && !!aiSettings.apiKey;
+  aiSettings.save();
+  aiBackdrop.classList.remove('open');
+  showToast(aiSettings.enabled ? 'AI assist on' : 'AI assist off');
+});
 
 const exportBackdrop = document.getElementById('exportBackdrop');
 document.getElementById('exportBtn').addEventListener('click', () => {
